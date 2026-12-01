@@ -66,6 +66,13 @@ ul{list-style:none;margin:0;padding:0}
 .mrow .set{flex:1;border:1px solid var(--ink);border-radius:12px;min-height:52px;font-weight:700;background:var(--surface);font-variant-numeric:tabular-nums}
 .mrow .step{width:56px;border:1px solid var(--line);border-radius:12px;min-height:52px;background:var(--surface)}
 .acts{display:flex;gap:8px}.acts>*{flex:1}
+#tip{width:min(88vw,360px);border:1px solid var(--line);border-radius:16px;padding:20px;background:var(--surface);color:var(--ink)}
+#tip::backdrop{background:rgba(10,12,30,.6)}
+#tip h2{margin:0 0 8px;font-size:22px;line-height:1.15}
+#tip p{margin:0;color:var(--muted)}
+#tip label{display:flex;align-items:center;gap:10px;min-height:44px;margin:10px 0}
+#tip input{width:22px;height:22px;flex:none;margin:0;accent-color:var(--accent)}
+#tip .primary{width:100%}
 #toast{position:fixed;left:50%;bottom:calc(env(safe-area-inset-bottom,0px) + 140px);transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:10px;z-index:9;max-width:88vw;text-align:center}
 </style>
 </head>
@@ -126,6 +133,13 @@ ul{list-style:none;margin:0;padding:0}
   <button class="primary" id="save">Save highlight</button>
 </div>
 
+<dialog id="tip" aria-labelledby="tiph">
+  <h2 id="tiph">Keep Spotify open</h2>
+  <p>Your music plays through the Spotify app. Even when you’re not using it, keep it open in the background. If your device isn’t listed, play any song in Spotify, then come back and tap Refresh.</p>
+  <label><input type="checkbox" id="tipno"> Don’t show this again</label>
+  <button class="primary" id="tipok">Got it</button>
+</dialog>
+
 <div id="toast" hidden></div>
 
 <script>
@@ -176,7 +190,7 @@ async function api(path,opt={}){
 
 /* ---------- state ---------- */
 let hl=JSON.parse(LS.getItem('mfp.h')||'[]');
-const saveHl=()=>LS.setItem('mfp.h',JSON.stringify(hl));
+const saveHl=()=>{LS.setItem('mfp.h',JSON.stringify(hl));renderList()}; // also refreshes the stars on Songs
 let P={uri:null,track:null,pos:0,at:0,playing:false,dur:0,src:'Liked songs'};
 const now=()=>P.playing?Math.min(P.dur||1e9,P.pos+performance.now()-P.at):P.pos;
 let armed=null,mark={s:null,e:null},markUri=null,touched=false,dragging=null,zoom={a:0,b:0},lastCmd=0;
@@ -309,7 +323,10 @@ function renderChips(){
 function renderList(){
   const q=$('#q').value.trim().toLowerCase();
   view=tracks.filter(t=>!q||(t.name+' '+t.artist).toLowerCase().includes(q));
-  $('#list').innerHTML=view.map((t,i)=>`<li class="row" data-i="${i}"><img src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div></li>`).join('');
+  const count={};
+  for(const h of hl)count[h.uri]=(count[h.uri]||0)+1;
+  const badge=n=>n?`<span class="rng" role="img" aria-label="${n} highlight${n>1?'s':''}">★ ${n}</span>`:'';
+  $('#list').innerHTML=view.map((t,i)=>`<li class="row" data-i="${i}"><img src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div>${badge(count[t.uri])}</li>`).join('');
   $('#more').hidden=!more;
 }
 function renderHl(){
@@ -404,9 +421,15 @@ $('#save').onclick=()=>{
   saveHl();clearMark();draw();toast('Saved to Highlights');
 };
 
+/* ---------- reminder ---------- */
+$('#tipok').onclick=()=>$('#tip').close();
+// "close" also fires when the popup is dismissed with Escape or the back gesture.
+$('#tip').addEventListener('close',()=>{if($('#tipno').checked)LS.setItem('mfp.tip','1')});
+
 /* ---------- boot ---------- */
 async function start(){
   $('#login').hidden=true;$('#tabs').hidden=false;tab(1);
+  if(!LS.getItem('mfp.tip'))$('#tip').showModal();
   try{pls=((await api('/me/playlists?limit=50')).items||[]).filter(Boolean).map(p=>({id:p.id,name:p.name}))}catch{}
   renderChips();load(true);renderHl();loadDevs();poll();
   setInterval(poll,3000);setInterval(tick,200);
