@@ -50,8 +50,12 @@ ul{list-style:none;margin:0;padding:0}
 #art{width:min(60vw,260px);aspect-ratio:1;border-radius:10px;align-self:center;object-fit:cover;background:var(--line)}
 #sheet h2{margin:0;font-size:22px;line-height:1.15}
 #sheet p{margin:0;color:var(--muted)}
-#bar{position:relative;height:40px;background:var(--line);border-radius:8px;cursor:pointer;touch-action:none;overflow:hidden;margin-top:6px}
-#mk{position:absolute;top:0;bottom:0;background:var(--mark);border-bottom:4px solid #181B34;opacity:.95}
+#bar{position:relative;height:56px;background:var(--line);border-radius:8px;cursor:pointer;touch-action:none;margin:10px 16px 4px}
+#mk{position:absolute;top:0;bottom:0;background:var(--mark);opacity:.95;pointer-events:none}
+.hd{position:absolute;top:-6px;bottom:-6px;width:44px;margin-left:-22px;touch-action:none;cursor:ew-resize;display:flex;justify-content:center;z-index:2}
+.hd::before{content:"";width:8px;border-radius:4px;background:#181B34;box-shadow:0 0 0 2px var(--mark)}
+#rd{text-align:center;font-weight:700;font-variant-numeric:tabular-nums}
+.devs{display:flex;gap:8px;margin-bottom:6px}.devs select{flex:1}
 #ph{position:absolute;top:0;bottom:0;width:3px;background:var(--accent);margin-left:-1px}
 .times{display:flex;justify-content:space-between;color:var(--muted);font-variant-numeric:tabular-nums;font-size:14px}
 .mrow{display:flex;gap:8px}
@@ -72,6 +76,7 @@ ul{list-style:none;margin:0;padding:0}
 
 <main id="songs" hidden>
   <h1>Songs</h1>
+  <div class="devs"><select id="dev" aria-label="Play on"></select><button class="ghost" id="devr" style="min-height:44px;padding:8px 14px">Refresh</button></div>
   <input id="q" type="search" placeholder="Filter this list" aria-label="Filter songs">
   <div class="chips" id="chips"></div>
   <div id="note"></div>
@@ -107,10 +112,9 @@ ul{list-style:none;margin:0;padding:0}
   <button id="close" class="ghost" style="align-self:flex-start">Close</button>
   <img id="art" alt="">
   <div><h2 id="tt"></h2><p id="ar"></p></div>
-  <div id="bar" aria-label="Song position"><i id="mk" hidden></i><i id="ph"></i></div>
+  <div id="bar" aria-label="Song position"><i id="mk" hidden></i><i id="ph"></i><div class="hd" id="hs" role="slider" aria-label="Highlight start"></div><div class="hd" id="he" role="slider" aria-label="Highlight end"></div></div>
   <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
-  <div class="mrow"><button class="step" data-m="s" data-d="-1000">−1s</button><button class="set" id="bs" data-set="s"></button><button class="step" data-m="s" data-d="1000">+1s</button></div>
-  <div class="mrow"><button class="step" data-m="e" data-d="-1000">−1s</button><button class="set" id="be" data-set="e"></button><button class="step" data-m="e" data-d="1000">+1s</button></div>
+  <div id="rd"></div>
   <div class="acts"><button class="ghost" id="pp">Pause</button><button class="ghost" id="prev">Preview</button></div>
   <button class="primary" id="save">Save highlight</button>
 </div>
@@ -173,18 +177,31 @@ let tracks=[],view=[],off=0,more=false,cur='liked',pls=[],hv=[];
 const norm=t=>{if(!t||!t.uri||t.type==='episode')return null;const im=t.album?.images||[];return{uri:t.uri,name:t.name,artist:(t.artists||[]).map(a=>a.name).join(', '),img:im[1]?.url||im[0]?.url||'',dur:t.duration_ms}};
 
 /* ---------- playback ---------- */
+let devs=[],devId=LS.getItem('mfp.d')||'';
+const dq=(sep)=>devId?sep+'device_id='+encodeURIComponent(devId):'';
+function renderDevs(){
+  const el=$('#dev');
+  el.innerHTML=devs.length?devs.map(d=>`<option value="${esc(d.id)}"${d.id===devId?' selected':''}>${esc(d.name)} (${esc(d.type)})</option>`).join(''):'<option value="">No devices found. Open Spotify on this phone</option>';
+}
+async function loadDevs(){
+  try{devs=(await api('/me/player/devices')).devices||[]}catch{devs=[]}
+  if(!devs.find(d=>d.id===devId)){
+    const ph=devs.find(d=>/smartphone|tablet/i.test(d.type));
+    devId=ph?ph.id:'';
+  }
+  if(devId)LS.setItem('mfp.d',devId);
+  renderDevs();
+}
 async function play(uri,pos){
   const body={uris:[uri],position_ms:Math.round(pos)};
-  try{
-    try{await api('/me/player/play',{method:'PUT',body})}
-    catch(e){
-      if(e.status!==404)throw e;
-      const d=(await api('/me/player/devices')).devices||[];
-      const dev=d.find(x=>x.is_active)||d.find(x=>/smartphone/i.test(x.type))||d[0];
-      if(!dev){toast('Open Spotify, play any song once, then come back.');return false}
-      await api('/me/player/play?device_id='+dev.id,{method:'PUT',body});
-    }
-  }catch(e){toast(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);return false}
+  if(!devId)await loadDevs();
+  if(!devId){toast('Open the Spotify app on this phone, play any song once, then tap Refresh.');return false}
+  try{await api('/me/player/play?device_id='+encodeURIComponent(devId),{method:'PUT',body})}
+  catch(e){
+    if(e.status===404){await loadDevs();toast('Your phone isn’t ready. Open Spotify on it, then try again.')}
+    else toast(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
+    return false;
+  }
   P.uri=uri;P.pos=pos;P.at=performance.now();P.playing=true;lastCmd=performance.now();
   return true;
 }
@@ -200,15 +217,15 @@ async function playHl(h,queue){
 }
 async function toggle(){
   try{
-    if(P.playing){P.pos=now();P.playing=false;await api('/me/player/pause',{method:'PUT'})}
-    else{await api('/me/player/play',{method:'PUT'});P.at=performance.now();P.playing=true}
+    if(P.playing){P.pos=now();P.playing=false;await api('/me/player/pause'+dq('?'),{method:'PUT'})}
+    else{await api('/me/player/play'+dq('?'),{method:'PUT'});P.at=performance.now();P.playing=true}
     lastCmd=performance.now();
   }catch(e){toast('Couldn’t change playback: '+e.message)}
   draw();
 }
 async function seek(ms){
   ms=Math.max(0,Math.min(P.dur,ms));
-  try{await api('/me/player/seek?position_ms='+Math.round(ms),{method:'PUT'});P.pos=ms;P.at=performance.now();lastCmd=performance.now()}
+  try{await api('/me/player/seek?position_ms='+Math.round(ms)+dq('&'),{method:'PUT'});P.pos=ms;P.at=performance.now();lastCmd=performance.now()}
   catch(e){toast('Couldn’t seek: '+e.message)}
 }
 async function poll(){
@@ -227,7 +244,7 @@ async function poll(){
 async function finish(){
   const a=armed;armed=null;
   if(a.queue&&a.queue.length)playHl(a.queue.shift(),a.queue);
-  else{P.pos=now();P.playing=false;try{await api('/me/player/pause',{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
+  else{P.pos=now();P.playing=false;try{await api('/me/player/pause'+dq('?'),{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
 }
 function tick(){
   const p=now();
@@ -241,14 +258,18 @@ function draw(){
   $('#mini').hidden=!t||!$('#sheet').hidden;
   if(!t)return;
   if(markUri!==P.uri){markUri=P.uri;mark={s:null,e:null}}
+  if(mark.s==null&&P.dur>2000){const s0=Math.max(0,Math.min(Math.round(now()),P.dur-20000));mark.s=s0;mark.e=Math.min(P.dur,s0+20000)}
   $('#mimg').src=t.img;$('#mt').textContent=t.name;$('#ma').textContent=t.artist;
   $('#mpp').textContent=P.playing?'Pause':'Play';
   $('#art').src=t.img;$('#tt').textContent=t.name;$('#ar').textContent=t.artist;
   $('#pp').textContent=P.playing?'Pause':'Play';$('#dur').textContent=fmt(P.dur);
-  $('#bs').textContent='Start '+(mark.s==null?'not set':fmt(mark.s));
-  $('#be').textContent='End '+(mark.e==null?'not set':fmt(mark.e));
   const mk=$('#mk');
-  if(mark.s!=null&&P.dur){const e=mark.e??mark.s+500;mk.style.left=mark.s/P.dur*100+'%';mk.style.width=Math.max(.8,(e-mark.s)/P.dur*100)+'%';mk.hidden=false}else mk.hidden=true;
+  if(mark.s!=null&&mark.e!=null&&P.dur){
+    mk.style.left=mark.s/P.dur*100+'%';mk.style.width=(mark.e-mark.s)/P.dur*100+'%';mk.hidden=false;
+    $('#hs').style.left=mark.s/P.dur*100+'%';$('#he').style.left=mark.e/P.dur*100+'%';
+    $('#hs').hidden=$('#he').hidden=false;
+    $('#rd').textContent=fmt(mark.s)+' to '+fmt(mark.e)+'  ('+Math.round((mark.e-mark.s)/1000)+'s)';
+  }else{mk.hidden=true;$('#hs').hidden=$('#he').hidden=true;$('#rd').textContent=''}
 }
 function renderChips(){
   const all=[{id:'liked',name:'Liked songs'},...pls];
@@ -311,25 +332,28 @@ $('#mini').onclick=e=>{if(e.target.id==='mpp'){toggle();return}sheet(true)};
 $('#close').onclick=()=>sheet(false);
 $('#pp').onclick=toggle;
 $('#bar').onpointerdown=e=>{const r=$('#bar').getBoundingClientRect();seek((e.clientX-r.left)/r.width*P.dur)};
-$('#sheet').addEventListener('click',e=>{
-  const b=e.target.closest('button');if(!b)return;
-  if(b.dataset.set){
-    const k=b.dataset.set,v=Math.round(now());
-    if(k==='e'&&(mark.s==null||v<=mark.s)){toast('Set the start first, then the end.');return}
-    mark[k]=v;if(k==='s'&&mark.e!=null&&mark.e<=v)mark.e=null;draw();
-  }else if(b.dataset.m){
-    const k=b.dataset.m;if(mark[k]==null){toast('Set it first.');return}
-    const v=Math.max(0,Math.min(P.dur,mark[k]+ +b.dataset.d));
-    if(k==='s'&&mark.e!=null&&v>=mark.e||k==='e'&&v<=mark.s)return;
+function drag(k,e){
+  e.preventDefault();e.stopPropagation();
+  const h=e.currentTarget;h.setPointerCapture(e.pointerId);
+  const r=$('#bar').getBoundingClientRect();
+  h.onpointermove=ev=>{
+    let v=Math.round((ev.clientX-r.left)/r.width*P.dur);
+    v=Math.max(0,Math.min(P.dur,v));
+    v=k==='s'?Math.min(v,mark.e-1000):Math.max(v,mark.s+1000);
     mark[k]=v;draw();
-  }
-});
+  };
+  h.onpointerup=h.onpointercancel=()=>{h.onpointermove=h.onpointerup=h.onpointercancel=null};
+}
+$('#hs').onpointerdown=e=>drag('s',e);
+$('#he').onpointerdown=e=>drag('e',e);
+$('#dev').onchange=e=>{devId=e.target.value;LS.setItem('mfp.d',devId)};
+$('#devr').onclick=async()=>{await loadDevs();toast(devId?'Playing on your selected device.':'No devices found. Open Spotify on this phone.')};
 $('#prev').onclick=async()=>{
-  if(mark.s==null||mark.e==null){toast('Set a start and an end first.');return}
+  if(mark.s==null||mark.e==null)return;
   armed=null;if(await play(P.uri,mark.s)){armed={uri:P.uri,end:mark.e-150,queue:[]};draw()}
 };
 $('#save').onclick=()=>{
-  if(mark.s==null||mark.e==null||mark.e-mark.s<1000){toast('Set a start and an end at least 1 second apart.');return}
+  if(mark.s==null||mark.e==null||mark.e-mark.s<1000){toast('Drag the handles at least 1 second apart.');return}
   const t=P.track;
   hl.push({id:Date.now().toString(36),uri:P.uri,name:t.name,artist:t.artist,img:t.img,dur:P.dur,start:mark.s,end:mark.e,src:P.src||'Liked songs',at:Date.now()});
   saveHl();mark={s:null,e:null};draw();toast('Saved to Highlights');
@@ -339,7 +363,7 @@ $('#save').onclick=()=>{
 async function start(){
   $('#login').hidden=true;$('#tabs').hidden=false;tab(1);
   try{pls=((await api('/me/playlists?limit=50')).items||[]).filter(Boolean).map(p=>({id:p.id,name:p.name}))}catch{}
-  renderChips();load(true);renderHl();poll();
+  renderChips();load(true);renderHl();loadDevs();poll();
   setInterval(poll,3000);setInterval(tick,200);
 }
 (async()=>{
