@@ -50,9 +50,17 @@ ul{list-style:none;margin:0;padding:0}
 #art{width:min(60vw,260px);aspect-ratio:1;border-radius:10px;align-self:center;object-fit:cover;background:var(--line)}
 #sheet h2{margin:0;font-size:22px;line-height:1.15}
 #sheet p{margin:0;color:var(--muted)}
-#bar{position:relative;height:40px;background:var(--line);border-radius:8px;cursor:pointer;touch-action:none;overflow:hidden;margin-top:6px}
-#mk{position:absolute;top:0;bottom:0;background:var(--mark);border-bottom:4px solid #181B34;opacity:.95}
-#ph{position:absolute;top:0;bottom:0;width:3px;background:var(--accent);margin-left:-1px}
+.track{position:relative;flex:none;height:40px;background:var(--line);border-radius:8px;cursor:pointer;touch-action:none;margin:10px 16px 4px}
+#zoom{height:64px}
+.mk{position:absolute;top:0;bottom:0;background:var(--mark);opacity:.95;pointer-events:none}
+/* Each handle's touch area sits outside the selection, so the two never overlap. */
+.hd{position:absolute;top:-6px;bottom:-6px;width:36px;touch-action:none;cursor:ew-resize;display:flex;z-index:2}
+.hd.s{margin-left:-36px;justify-content:flex-end}
+.hd.e{justify-content:flex-start}
+.hd::before{content:"";width:8px;border-radius:4px;background:#181B34;box-shadow:0 0 0 2px var(--mark)}
+#rd{text-align:center;font-weight:700;font-variant-numeric:tabular-nums}
+.devs{display:flex;gap:8px;margin-bottom:6px}.devs select{flex:1}
+.ph{pointer-events:none;position:absolute;top:0;bottom:0;width:3px;background:var(--accent);margin-left:-1px}
 .times{display:flex;justify-content:space-between;color:var(--muted);font-variant-numeric:tabular-nums;font-size:14px}
 .mrow{display:flex;gap:8px}
 .mrow .set{flex:1;border:1px solid var(--ink);border-radius:12px;min-height:52px;font-weight:700;background:var(--surface);font-variant-numeric:tabular-nums}
@@ -72,6 +80,7 @@ ul{list-style:none;margin:0;padding:0}
 
 <main id="songs" hidden>
   <h1>Songs</h1>
+  <div class="devs"><select id="dev" aria-label="Play on"></select><button class="ghost" id="devr" style="min-height:44px;padding:8px 14px">Refresh</button></div>
   <input id="q" type="search" placeholder="Filter this list" aria-label="Filter songs">
   <div class="chips" id="chips"></div>
   <div id="note"></div>
@@ -107,10 +116,12 @@ ul{list-style:none;margin:0;padding:0}
   <button id="close" class="ghost" style="align-self:flex-start">Close</button>
   <img id="art" alt="">
   <div><h2 id="tt"></h2><p id="ar"></p></div>
-  <div id="bar" aria-label="Song position"><i id="mk" hidden></i><i id="ph"></i></div>
+  <div class="track" id="bar" aria-label="Whole song"><i class="mk" hidden></i><i class="ph"></i><div class="hd s" hidden role="slider" aria-label="Highlight start"></div><div class="hd e" hidden role="slider" aria-label="Highlight end"></div></div>
   <div class="times"><span id="cur">0:00</span><span id="dur">0:00</span></div>
-  <div class="mrow"><button class="step" data-m="s" data-d="-1000">−1s</button><button class="set" id="bs" data-set="s"></button><button class="step" data-m="s" data-d="1000">+1s</button></div>
-  <div class="mrow"><button class="step" data-m="e" data-d="-1000">−1s</button><button class="set" id="be" data-set="e"></button><button class="step" data-m="e" data-d="1000">+1s</button></div>
+  <p>Zoomed in, for fine tuning</p>
+  <div class="track" id="zoom" aria-label="Zoomed in on the highlight"><i class="mk" hidden></i><i class="ph"></i><div class="hd s" hidden role="slider" aria-label="Highlight start, fine tuning"></div><div class="hd e" hidden role="slider" aria-label="Highlight end, fine tuning"></div></div>
+  <div class="times"><span id="za"></span><span id="zb"></span></div>
+  <div id="rd"></div>
   <div class="acts"><button class="ghost" id="pp">Pause</button><button class="ghost" id="prev">Preview</button></div>
   <button class="primary" id="save">Save highlight</button>
 </div>
@@ -124,6 +135,7 @@ const SCOPES='user-library-read playlist-read-private playlist-read-collaborativ
 const $=s=>document.querySelector(s), LS=localStorage;
 const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const fmt=ms=>{ms=Math.max(0,Math.round(ms/1000));return Math.floor(ms/60)+':'+String(ms%60).padStart(2,'0')};
+const fmt1=ms=>{const d=Math.max(0,Math.round(ms/100));return Math.floor(d/600)+':'+(d%600/10).toFixed(1).padStart(4,'0')};
 let tt;const toast=m=>{const t=$('#toast');t.textContent=m;t.hidden=false;clearTimeout(tt);tt=setTimeout(()=>t.hidden=true,3000)};
 
 /* ---------- login (PKCE) ---------- */
@@ -167,24 +179,39 @@ let hl=JSON.parse(LS.getItem('mfp.h')||'[]');
 const saveHl=()=>LS.setItem('mfp.h',JSON.stringify(hl));
 let P={uri:null,track:null,pos:0,at:0,playing:false,dur:0,src:'Liked songs'};
 const now=()=>P.playing?Math.min(P.dur||1e9,P.pos+performance.now()-P.at):P.pos;
-let armed=null,mark={s:null,e:null},markUri=null,lastCmd=0;
+let armed=null,mark={s:null,e:null},markUri=null,touched=false,dragging=null,zoom={a:0,b:0},lastCmd=0;
 let tracks=[],view=[],off=0,more=false,cur='liked',pls=[],hv=[];
 
 const norm=t=>{if(!t||!t.uri||t.type==='episode')return null;const im=t.album?.images||[];return{uri:t.uri,name:t.name,artist:(t.artists||[]).map(a=>a.name).join(', '),img:im[1]?.url||im[0]?.url||'',dur:t.duration_ms}};
 
 /* ---------- playback ---------- */
+let devs=[],devId=LS.getItem('mfp.d')||'';
+const dq=(sep)=>devId?sep+'device_id='+encodeURIComponent(devId):'';
+function renderDevs(){
+  const el=$('#dev');
+  const none=devId?'':'<option value="" selected disabled>Phone not found. Choose a device</option>';
+  el.innerHTML=devs.length?none+devs.map(d=>`<option value="${esc(d.id)}"${d.id===devId?' selected':''}>${esc(d.name)} (${esc(d.type)})</option>`).join(''):'<option value="">No devices found. Open Spotify on this phone</option>';
+}
+async function loadDevs(){
+  try{devs=((await api('/me/player/devices')).devices||[]).filter(d=>d.id&&!d.is_restricted)}catch{devs=[]}
+  if(!devs.find(d=>d.id===devId)){
+    const ph=devs.find(d=>/smartphone|tablet/i.test(d.type));
+    devId=ph?ph.id:'';
+  }
+  if(devId)LS.setItem('mfp.d',devId);
+  renderDevs();
+}
+const noDev=()=>devs.length?'Phone not found. Open Spotify on it and tap Refresh, or choose another device on the Songs page.':'No devices found. Open Spotify on this phone, play any song once, then tap Refresh.';
 async function play(uri,pos){
   const body={uris:[uri],position_ms:Math.round(pos)};
-  try{
-    try{await api('/me/player/play',{method:'PUT',body})}
-    catch(e){
-      if(e.status!==404)throw e;
-      const d=(await api('/me/player/devices')).devices||[];
-      const dev=d.find(x=>x.is_active)||d.find(x=>/smartphone/i.test(x.type))||d[0];
-      if(!dev){toast('Open Spotify, play any song once, then come back.');return false}
-      await api('/me/player/play?device_id='+dev.id,{method:'PUT',body});
-    }
-  }catch(e){toast(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);return false}
+  if(!devId)await loadDevs();
+  if(!devId){toast(noDev());return false}
+  try{await api('/me/player/play?device_id='+encodeURIComponent(devId),{method:'PUT',body})}
+  catch(e){
+    if(e.status===404){await loadDevs();toast('That device isn’t ready. Open Spotify on it, then try again.')}
+    else toast(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
+    return false;
+  }
   P.uri=uri;P.pos=pos;P.at=performance.now();P.playing=true;lastCmd=performance.now();
   return true;
 }
@@ -200,15 +227,15 @@ async function playHl(h,queue){
 }
 async function toggle(){
   try{
-    if(P.playing){P.pos=now();P.playing=false;await api('/me/player/pause',{method:'PUT'})}
-    else{await api('/me/player/play',{method:'PUT'});P.at=performance.now();P.playing=true}
+    if(P.playing){P.pos=now();P.playing=false;await api('/me/player/pause'+dq('?'),{method:'PUT'})}
+    else{await api('/me/player/play'+dq('?'),{method:'PUT'});P.at=performance.now();P.playing=true}
     lastCmd=performance.now();
   }catch(e){toast('Couldn’t change playback: '+e.message)}
   draw();
 }
 async function seek(ms){
   ms=Math.max(0,Math.min(P.dur,ms));
-  try{await api('/me/player/seek?position_ms='+Math.round(ms),{method:'PUT'});P.pos=ms;P.at=performance.now();lastCmd=performance.now()}
+  try{await api('/me/player/seek?position_ms='+Math.round(ms)+dq('&'),{method:'PUT'});P.pos=ms;P.at=performance.now();lastCmd=performance.now()}
   catch(e){toast('Couldn’t seek: '+e.message)}
 }
 async function poll(){
@@ -227,28 +254,53 @@ async function poll(){
 async function finish(){
   const a=armed;armed=null;
   if(a.queue&&a.queue.length)playHl(a.queue.shift(),a.queue);
-  else{P.pos=now();P.playing=false;try{await api('/me/player/pause',{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
+  else{P.pos=now();P.playing=false;try{await api('/me/player/pause'+dq('?'),{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
 }
 function tick(){
   const p=now();
   if(armed){if(P.uri!==armed.uri)armed=null;else if(p>=armed.end)finish()}
-  if(!$('#sheet').hidden&&P.dur){$('#cur').textContent=fmt(p);$('#ph').style.left=(p/P.dur*100)+'%'}
+  if(!$('#sheet').hidden&&P.dur){$('#cur').textContent=fmt(p);$('#bar .ph').style.left=(p/P.dur*100)+'%';
+    const z=$('#zoom .ph');z.hidden=p<zoom.a||p>zoom.b||zoom.b<=zoom.a;if(!z.hidden)z.style.left=(p-zoom.a)/(zoom.b-zoom.a)*100+'%'}
 }
 
 /* ---------- drawing ---------- */
+function clearMark(){mark={s:null,e:null};touched=false;dragging=null}
+// Suggest 10 seconds either side of the current position, kept inside the song.
+function seedMark(){
+  const len=Math.min(20000,P.dur),s=Math.max(0,Math.min(Math.round(now())-len/2,P.dur-len));
+  mark={s:Math.round(s),e:Math.round(s+len)};
+}
+// Zoom to the selection plus room on each side. Stays still while a zoomed handle is dragged.
+function setZoom(){
+  if(dragging==='zoom')return;
+  const w=Math.min(P.dur,Math.max(20000,(mark.e-mark.s)*2));
+  const a=Math.max(0,Math.min((mark.s+mark.e)/2-w/2,P.dur-w));
+  zoom={a,b:a+w};
+}
+const span=id=>id==='zoom'?zoom:{a:0,b:P.dur};
+function drawTrack(id,on){
+  const el=$('#'+id),mk=el.querySelector('.mk'),hs=el.querySelector('.hd.s'),he=el.querySelector('.hd.e');
+  mk.hidden=hs.hidden=he.hidden=!on;
+  if(!on)return;
+  const {a,b}=span(id),pct=v=>(v-a)/(b-a)*100;
+  mk.style.left=hs.style.left=pct(mark.s)+'%';he.style.left=pct(mark.e)+'%';
+  mk.style.width=pct(mark.e)-pct(mark.s)+'%';
+}
 function draw(){
   const t=P.track;
   $('#mini').hidden=!t||!$('#sheet').hidden;
   if(!t)return;
-  if(markUri!==P.uri){markUri=P.uri;mark={s:null,e:null}}
+  if(markUri!==P.uri){markUri=P.uri;clearMark()}
+  if(mark.s==null&&P.dur>2000&&!$('#sheet').hidden)seedMark();
   $('#mimg').src=t.img;$('#mt').textContent=t.name;$('#ma').textContent=t.artist;
   $('#mpp').textContent=P.playing?'Pause':'Play';
   $('#art').src=t.img;$('#tt').textContent=t.name;$('#ar').textContent=t.artist;
   $('#pp').textContent=P.playing?'Pause':'Play';$('#dur').textContent=fmt(P.dur);
-  $('#bs').textContent='Start '+(mark.s==null?'not set':fmt(mark.s));
-  $('#be').textContent='End '+(mark.e==null?'not set':fmt(mark.e));
-  const mk=$('#mk');
-  if(mark.s!=null&&P.dur){const e=mark.e??mark.s+500;mk.style.left=mark.s/P.dur*100+'%';mk.style.width=Math.max(.8,(e-mark.s)/P.dur*100)+'%';mk.hidden=false}else mk.hidden=true;
+  const on=mark.s!=null&&mark.e!=null&&P.dur>0;
+  if(on)setZoom();
+  drawTrack('bar',on);drawTrack('zoom',on);
+  $('#za').textContent=on?fmt1(zoom.a):'';$('#zb').textContent=on?fmt1(zoom.b):'';
+  $('#rd').textContent=on?fmt1(mark.s)+' to '+fmt1(mark.e)+'  ('+((mark.e-mark.s)/1000).toFixed(1)+'s)':'';
 }
 function renderChips(){
   const all=[{id:'liked',name:'Liked songs'},...pls];
@@ -269,7 +321,7 @@ function renderHl(){
     if(s==='group'&&x.src!==last){last=x.src;h+=`<li class="grp">${esc(x.src)}</li>`}
     h+=`<li class="row" data-i="${i}"><img src="${esc(x.img)}" alt=""><div class="meta"><b>${esc(x.name)}</b><span>${esc(x.artist)}</span></div><span class="rng">${fmt(x.start)}–${fmt(x.end)}</span><button class="del" data-del="${i}" aria-label="Remove highlight">✕</button></li>`;
   });
-  $('#hlist').innerHTML=h||'<li class="empty">No highlights yet. Play a song, open the player, mark where your favorite part starts and ends, then save it.</li>';
+  $('#hlist').innerHTML=h||'<li class="empty">No highlights yet. Play a song, open the player, drag the handles around your favorite part, then save it.</li>';
   $('#playall').hidden=!hv.length;
 }
 
@@ -291,7 +343,10 @@ function tab(n){
   $('#t1').setAttribute('aria-selected',n===1);$('#t2').setAttribute('aria-selected',n===2);
   if(n===2)renderHl();
 }
-function sheet(open){$('#sheet').hidden=!open;draw();tick()}
+function sheet(open){
+  if(open&&!touched)clearMark(); // a fresh suggestion, unless you already adjusted this one
+  $('#sheet').hidden=!open;draw();tick();
+}
 
 /* ---------- events ---------- */
 $('#connect').onclick=login;
@@ -310,36 +365,50 @@ $('#playall').onclick=()=>{const q=[...hv];if(q.length)playHl(q.shift(),q)};
 $('#mini').onclick=e=>{if(e.target.id==='mpp'){toggle();return}sheet(true)};
 $('#close').onclick=()=>sheet(false);
 $('#pp').onclick=toggle;
-$('#bar').onpointerdown=e=>{const r=$('#bar').getBoundingClientRect();seek((e.clientX-r.left)/r.width*P.dur)};
-$('#sheet').addEventListener('click',e=>{
-  const b=e.target.closest('button');if(!b)return;
-  if(b.dataset.set){
-    const k=b.dataset.set,v=Math.round(now());
-    if(k==='e'&&(mark.s==null||v<=mark.s)){toast('Set the start first, then the end.');return}
-    mark[k]=v;if(k==='s'&&mark.e!=null&&mark.e<=v)mark.e=null;draw();
-  }else if(b.dataset.m){
-    const k=b.dataset.m;if(mark[k]==null){toast('Set it first.');return}
-    const v=Math.max(0,Math.min(P.dur,mark[k]+ +b.dataset.d));
-    if(k==='s'&&mark.e!=null&&v>=mark.e||k==='e'&&v<=mark.s)return;
-    mark[k]=v;draw();
-  }
-});
+function drag(id,k,e){
+  e.preventDefault();e.stopPropagation();
+  if(dragging||mark[k]==null)return;
+  const h=e.currentTarget,r=$('#'+id).getBoundingClientRect(),{a,b}=span(id),uri=markUri;
+  const at=x=>a+(x-r.left)/r.width*(b-a);
+  const grab=at(e.clientX)-mark[k]; // keeps the edge from jumping to your finger
+  h.setPointerCapture(e.pointerId);dragging=id;touched=true;
+  h.onpointermove=ev=>{
+    if(ev.pointerId!==e.pointerId||markUri!==uri||dragging!==id)return;
+    const v=Math.max(a,Math.min(b,at(ev.clientX)-grab));
+    mark[k]=Math.round(k==='s'?Math.min(v,mark.e-1000):Math.max(v,mark.s+1000));
+    draw();
+  };
+  h.onpointerup=h.onpointercancel=ev=>{
+    if(ev.pointerId!==e.pointerId)return;
+    h.onpointermove=h.onpointerup=h.onpointercancel=null;
+    if(dragging===id)dragging=null;
+    draw();
+  };
+}
+for(const id of ['bar','zoom']){
+  const el=$('#'+id);
+  el.onpointerdown=e=>{if(dragging||!P.dur)return;const r=el.getBoundingClientRect(),{a,b}=span(id);if(b>a)seek(a+(e.clientX-r.left)/r.width*(b-a))};
+  el.querySelector('.hd.s').onpointerdown=e=>drag(id,'s',e);
+  el.querySelector('.hd.e').onpointerdown=e=>drag(id,'e',e);
+}
+$('#dev').onchange=e=>{devId=e.target.value;LS.setItem('mfp.d',devId);renderDevs()};
+$('#devr').onclick=async()=>{await loadDevs();const d=devs.find(x=>x.id===devId);toast(d?'Songs will play on '+d.name+'.':noDev())};
 $('#prev').onclick=async()=>{
-  if(mark.s==null||mark.e==null){toast('Set a start and an end first.');return}
-  armed=null;if(await play(P.uri,mark.s)){armed={uri:P.uri,end:mark.e-150,queue:[]};draw()}
+  if(mark.s==null||mark.e==null)return;
+  touched=true;armed=null;if(await play(P.uri,mark.s)){armed={uri:P.uri,end:mark.e-150,queue:[]};draw()}
 };
 $('#save').onclick=()=>{
-  if(mark.s==null||mark.e==null||mark.e-mark.s<1000){toast('Set a start and an end at least 1 second apart.');return}
+  if(mark.s==null||mark.e==null||mark.e-mark.s<1000){toast('Drag the handles at least 1 second apart.');return}
   const t=P.track;
   hl.push({id:Date.now().toString(36),uri:P.uri,name:t.name,artist:t.artist,img:t.img,dur:P.dur,start:mark.s,end:mark.e,src:P.src||'Liked songs',at:Date.now()});
-  saveHl();mark={s:null,e:null};draw();toast('Saved to Highlights');
+  saveHl();clearMark();draw();toast('Saved to Highlights');
 };
 
 /* ---------- boot ---------- */
 async function start(){
   $('#login').hidden=true;$('#tabs').hidden=false;tab(1);
   try{pls=((await api('/me/playlists?limit=50')).items||[]).filter(Boolean).map(p=>({id:p.id,name:p.name}))}catch{}
-  renderChips();load(true);renderHl();poll();
+  renderChips();load(true);renderHl();loadDevs();poll();
   setInterval(poll,3000);setInterval(tick,200);
 }
 (async()=>{
