@@ -192,7 +192,9 @@ async function api(path,opt={}){
 let hl=JSON.parse(LS.getItem('mfp.h')||'[]');
 const saveHl=()=>{LS.setItem('mfp.h',JSON.stringify(hl));renderList()}; // also refreshes the stars on Songs
 let P={uri:null,track:null,pos:0,at:0,playing:false,dur:0,src:'Liked songs'};
-const now=()=>P.playing?Math.min(P.dur||1e9,P.pos+performance.now()-P.at):P.pos;
+let cmdId=0,starting=false;
+const wait=ms=>new Promise(f=>setTimeout(f,ms));
+const now=()=>P.playing&&!starting?Math.min(P.dur||1e9,P.pos+performance.now()-P.at):P.pos;
 let armed=null,mark={s:null,e:null},markUri=null,touched=false,dragging=null,zoom={a:0,b:0},lastCmd=0;
 let tracks=[],view=[],off=0,more=false,cur='liked',pls=[],hv=[];
 
@@ -216,47 +218,90 @@ async function loadDevs(){
   renderDevs();
 }
 const noDev=()=>devs.length?'Phone not found. Open Spotify on it and tap Refresh, or choose another device on the Songs page.':'No devices found. Open Spotify on this phone, play any song once, then tap Refresh.';
-async function play(uri,pos){
-  const body={uris:[uri],position_ms:Math.round(pos)};
+const seekTo=pos=>api('/me/player/seek?position_ms='+Math.round(pos)+dq('&'),{method:'PUT'});
+// Resolves true once the song is playing from pos, or false if it failed or was replaced by a newer command.
+async function play(uri,pos,t,src){
+  const id=++cmdId,prev={...P};
+  armed=null;starting=true;
+  Object.assign(P,{uri,pos,at:performance.now(),playing:true}); // show it straight away
+  if(t){P.track=t;P.dur=t.dur;P.src=src}
+  draw();
+  const fail=m=>{if(id===cmdId){starting=false;P=prev;toast(m);draw()}return false};
   if(!devId)await loadDevs();
-  if(!devId){toast(noDev());return false}
-  try{await api('/me/player/play?device_id='+encodeURIComponent(devId),{method:'PUT',body})}
+  if(id!==cmdId)return false;
+  if(!devId)return fail(noDev());
+  try{await api('/me/player/play?device_id='+encodeURIComponent(devId),{method:'PUT',body:{uris:[uri],position_ms:Math.round(pos)}})}
   catch(e){
-    if(e.status===404){await loadDevs();toast('That device isn’t ready. Open Spotify on it, then try again.')}
-    else toast(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
-    return false;
+    if(e.status===404){await loadDevs();return fail('That device isn’t ready. Open Spotify on it, then try again.')}
+    return fail(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
   }
-  P.uri=uri;P.pos=pos;P.at=performance.now();P.playing=true;lastCmd=performance.now();
+  if(id!==cmdId)return false;
+  if(pos>0){
+    try{await jump(uri,pos,id)}
+    catch(e){
+      if(id===cmdId){starting=false;lastCmd=0;toast('Couldn’t jump to your highlight: '+e.message);poll()}
+      return false;
+    }
+    if(id!==cmdId)return false;
+  }
+  starting=false;P.pos=pos;P.at=lastCmd=performance.now();draw();
+  if(pos>0)checkJump(uri,pos,id);
   return true;
 }
-async function playTrack(t,src){
-  if(await play(t.uri,0)){P.track=t;P.dur=t.dur;P.src=src;armed=null;draw()}
+// Spotify can ignore the start position in the play request, so wait for the song to start, then seek.
+async function jump(uri,pos,id){
+  for(let i=0;i<6;i++){
+    await wait(300);
+    if(id!==cmdId)return;
+    const s=await api('/me/player').catch(()=>({}));
+    if(id!==cmdId)return;
+    if(s.item?.uri===uri&&s.is_playing)break;
+  }
+  await wait(250);
+  if(id===cmdId)await seekTo(pos);
 }
-async function playHl(h,queue){
-  armed=null;
-  if(await play(h.uri,h.start)){
-    P.track={uri:h.uri,name:h.name,artist:h.artist,img:h.img,dur:h.dur};P.dur=h.dur;P.src=h.src;
-    armed={uri:h.uri,end:h.end-150,queue};draw();
+// If Spotify reports a position far from the expected one, seek again (twice at most).
+async function checkJump(uri,pos,id){
+  for(let i=0;i<2;i++){
+    await wait(1200);
+    if(id!==cmdId)return;
+    try{
+      const s=await api('/me/player');
+      if(id!==cmdId||s.item?.uri!==uri||!s.is_playing||Math.abs(s.progress_ms-now())<2500)return;
+      await seekTo(pos);
+      if(id!==cmdId)return;
+      P.pos=pos;P.at=lastCmd=performance.now();
+    }catch{return}
   }
 }
+function playTrack(t,src){return play(t.uri,0,t,src)}
+async function playHl(h,queue){
+  const t={uri:h.uri,name:h.name,artist:h.artist,img:h.img,dur:h.dur};
+  if(await play(h.uri,h.start,t,h.src))armed={uri:h.uri,end:h.end-150,queue};
+}
 async function toggle(){
+  if(starting)return;
+  cmdId++;
   try{
-    if(P.playing){P.pos=now();P.playing=false;await api('/me/player/pause'+dq('?'),{method:'PUT'})}
+    if(P.playing){P.pos=now();P.playing=false;draw();await api('/me/player/pause'+dq('?'),{method:'PUT'})}
     else{await api('/me/player/play'+dq('?'),{method:'PUT'});P.at=performance.now();P.playing=true}
     lastCmd=performance.now();
   }catch(e){toast('Couldn’t change playback: '+e.message)}
   draw();
 }
 async function seek(ms){
+  if(starting)return;
+  const id=++cmdId;
   ms=Math.max(0,Math.min(P.dur,ms));
-  try{await api('/me/player/seek?position_ms='+Math.round(ms)+dq('&'),{method:'PUT'});P.pos=ms;P.at=performance.now();lastCmd=performance.now()}
+  try{await seekTo(ms);if(id!==cmdId)return;P.pos=ms;P.at=lastCmd=performance.now()}
   catch(e){toast('Couldn’t seek: '+e.message)}
 }
 async function poll(){
-  if(document.hidden||performance.now()-lastCmd<2500)return;
-  const t0=performance.now();
+  if(document.hidden||starting||performance.now()-lastCmd<2500)return;
+  const t0=performance.now(),id=cmdId;
   try{
     const s=await api('/me/player');
+    if(id!==cmdId)return; // out of date: something was played, paused or moved meanwhile
     if(s.item){
       const n=norm(s.item);if(n)P.track=n;
       P.dur=s.item.duration_ms;P.uri=s.item.uri;P.playing=s.is_playing;
@@ -268,16 +313,24 @@ async function poll(){
 async function finish(){
   const a=armed;armed=null;
   if(a.queue&&a.queue.length)playHl(a.queue.shift(),a.queue);
-  else{P.pos=now();P.playing=false;try{await api('/me/player/pause'+dq('?'),{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
+  else{cmdId++;P.pos=now();P.playing=false;draw();try{await api('/me/player/pause'+dq('?'),{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
 }
 function tick(){
-  const p=now();
-  if(armed){if(P.uri!==armed.uri)armed=null;else if(p>=armed.end)finish()}
-  if(!$('#sheet').hidden&&P.dur){$('#cur').textContent=fmt(p);$('#bar .ph').style.left=(p/P.dur*100)+'%';
-    const z=$('#zoom .ph');z.hidden=p<zoom.a||p>zoom.b||zoom.b<=zoom.a;if(!z.hidden)z.style.left=(p-zoom.a)/(zoom.b-zoom.a)*100+'%'}
+  if(armed&&!starting){if(P.uri!==armed.uri)armed=null;else if(now()>=armed.end)finish()}
 }
+function drawHead(){
+  if($('#sheet').hidden||!P.dur)return;
+  const p=now(),z=$('#zoom .ph');
+  setText('#cur',fmt(p));$('#bar .ph').style.left=(p/P.dur*100)+'%';
+  z.hidden=p<zoom.a||p>zoom.b||zoom.b<=zoom.a;
+  if(!z.hidden)z.style.left=(p-zoom.a)/(zoom.b-zoom.a)*100+'%';
+}
+function frame(){drawHead();requestAnimationFrame(frame)}
 
 /* ---------- drawing ---------- */
+// Only touch the page when something changed. Setting an image again can make the phone reload it.
+const setText=(q,v)=>{const el=$(q);if(el.textContent!==v)el.textContent=v};
+const setImg=(q,v)=>{const el=$(q);if(el.getAttribute('src')!==v)el.setAttribute('src',v)};
 function clearMark(){mark={s:null,e:null};touched=false;dragging=null}
 // Suggest 10 seconds either side of the current position, kept inside the song.
 function seedMark(){
@@ -306,16 +359,22 @@ function draw(){
   if(!t)return;
   if(markUri!==P.uri){markUri=P.uri;clearMark()}
   if(mark.s==null&&P.dur>2000&&!$('#sheet').hidden)seedMark();
-  $('#mimg').src=t.img;$('#mt').textContent=t.name;$('#ma').textContent=t.artist;
-  $('#mpp').textContent=P.playing?'Pause':'Play';
-  $('#art').src=t.img;$('#tt').textContent=t.name;$('#ar').textContent=t.artist;
-  $('#pp').textContent=P.playing?'Pause':'Play';$('#dur').textContent=fmt(P.dur);
+  const label=starting?'Starting…':P.playing?'Pause':'Play';
+  setImg('#mimg',t.img);setText('#mt',t.name);setText('#ma',t.artist);setText('#mpp',label);
+  setImg('#art',t.img);setText('#tt',t.name);setText('#ar',t.artist);setText('#pp',label);
+  setText('#dur',fmt(P.dur));
+  drawMark();
+}
+// Just the selection, so dragging doesn't redraw the whole player.
+function drawMark(){
   const on=mark.s!=null&&mark.e!=null&&P.dur>0;
   if(on)setZoom();
   drawTrack('bar',on);drawTrack('zoom',on);
-  $('#za').textContent=on?fmt1(zoom.a):'';$('#zb').textContent=on?fmt1(zoom.b):'';
-  $('#rd').textContent=on?fmt1(mark.s)+' to '+fmt1(mark.e)+'  ('+((mark.e-mark.s)/1000).toFixed(1)+'s)':'';
+  setText('#za',on?fmt1(zoom.a):'');setText('#zb',on?fmt1(zoom.b):'');
+  setText('#rd',on?fmt1(mark.s)+' to '+fmt1(mark.e)+'  ('+((mark.e-mark.s)/1000).toFixed(1)+'s)':'');
 }
+let markFrame=0;
+function queueMark(){if(!markFrame)markFrame=requestAnimationFrame(()=>{markFrame=0;drawMark()})}
 function renderChips(){
   const all=[{id:'liked',name:'Liked songs'},...pls];
   $('#chips').innerHTML=all.map(c=>`<button data-id="${esc(c.id)}" data-n="${esc(c.name)}" aria-pressed="${c.id===cur}">${esc(c.name)}</button>`).join('');
@@ -326,7 +385,7 @@ function renderList(){
   const count={};
   for(const h of hl)count[h.uri]=(count[h.uri]||0)+1;
   const badge=n=>n?`<span class="rng" role="img" aria-label="${n} highlight${n>1?'s':''}">★ ${n}</span>`:'';
-  $('#list').innerHTML=view.map((t,i)=>`<li class="row" data-i="${i}"><img src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div>${badge(count[t.uri])}</li>`).join('');
+  $('#list').innerHTML=view.map((t,i)=>`<li class="row" data-i="${i}"><img loading="lazy" decoding="async" src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div>${badge(count[t.uri])}</li>`).join('');
   $('#more').hidden=!more;
 }
 function renderHl(){
@@ -336,7 +395,7 @@ function renderHl(){
   let h='',last;
   hv.forEach((x,i)=>{
     if(s==='group'&&x.src!==last){last=x.src;h+=`<li class="grp">${esc(x.src)}</li>`}
-    h+=`<li class="row" data-i="${i}"><img src="${esc(x.img)}" alt=""><div class="meta"><b>${esc(x.name)}</b><span>${esc(x.artist)}</span></div><span class="rng">${fmt(x.start)}–${fmt(x.end)}</span><button class="del" data-del="${i}" aria-label="Remove highlight">✕</button></li>`;
+    h+=`<li class="row" data-i="${i}"><img loading="lazy" decoding="async" src="${esc(x.img)}" alt=""><div class="meta"><b>${esc(x.name)}</b><span>${esc(x.artist)}</span></div><span class="rng">${fmt(x.start)}–${fmt(x.end)}</span><button class="del" data-del="${i}" aria-label="Remove highlight">✕</button></li>`;
   });
   $('#hlist').innerHTML=h||'<li class="empty">No highlights yet. Play a song, open the player, drag the handles around your favorite part, then save it.</li>';
   $('#playall').hidden=!hv.length;
@@ -362,7 +421,7 @@ function tab(n){
 }
 function sheet(open){
   if(open&&!touched)clearMark(); // a fresh suggestion, unless you already adjusted this one
-  $('#sheet').hidden=!open;draw();tick();
+  $('#sheet').hidden=!open;draw();drawHead();
 }
 
 /* ---------- events ---------- */
@@ -393,7 +452,7 @@ function drag(id,k,e){
     if(ev.pointerId!==e.pointerId||markUri!==uri||dragging!==id)return;
     const v=Math.max(a,Math.min(b,at(ev.clientX)-grab));
     mark[k]=Math.round(k==='s'?Math.min(v,mark.e-1000):Math.max(v,mark.s+1000));
-    draw();
+    queueMark();
   };
   h.onpointerup=h.onpointercancel=ev=>{
     if(ev.pointerId!==e.pointerId)return;
@@ -412,7 +471,8 @@ $('#dev').onchange=e=>{devId=e.target.value;LS.setItem('mfp.d',devId);renderDevs
 $('#devr').onclick=async()=>{await loadDevs();const d=devs.find(x=>x.id===devId);toast(d?'Songs will play on '+d.name+'.':noDev())};
 $('#prev').onclick=async()=>{
   if(mark.s==null||mark.e==null)return;
-  touched=true;armed=null;if(await play(P.uri,mark.s)){armed={uri:P.uri,end:mark.e-150,queue:[]};draw()}
+  touched=true;const {s,e}=mark,uri=P.uri;
+  if(await play(uri,s))armed={uri,end:e-150,queue:[]};
 };
 $('#save').onclick=()=>{
   if(mark.s==null||mark.e==null||mark.e-mark.s<1000){toast('Drag the handles at least 1 second apart.');return}
@@ -432,7 +492,7 @@ async function start(){
   if(!LS.getItem('mfp.tip'))$('#tip').showModal();
   try{pls=((await api('/me/playlists?limit=50')).items||[]).filter(Boolean).map(p=>({id:p.id,name:p.name}))}catch{}
   renderChips();load(true);renderHl();loadDevs();poll();
-  setInterval(poll,3000);setInterval(tick,200);
+  setInterval(poll,3000);setInterval(tick,100);frame();
 }
 (async()=>{
   const p=new URLSearchParams(location.search);
