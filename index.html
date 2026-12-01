@@ -218,10 +218,22 @@ async function loadDevs(){
   renderDevs();
 }
 const noDev=()=>devs.length?'Phone not found. Open Spotify on it and tap Refresh, or choose another device on the Songs page.':'No devices found. Open Spotify on this phone, play any song once, then tap Refresh.';
-const seekTo=pos=>api('/me/player/seek?position_ms='+Math.round(pos)+dq('&'),{method:'PUT'});
+// Spotify doesn't guarantee the order of player commands, so send them one at a time.
+// A command is skipped if live() says it's out of date by the time its turn comes.
+let line=Promise.resolve();
+function send(path,body,live=()=>true){
+  const run=line.then(()=>live()?api(path,{method:'PUT',body,signal:AbortSignal.timeout?.(8000)}):null);
+  line=run.catch(()=>{});
+  return run;
+}
+const seekTo=(pos,live)=>send('/me/player/seek?position_ms='+Math.round(pos)+dq('&'),undefined,live);
+const pauseNow=live=>send('/me/player/pause'+dq('?'),undefined,live);
+const resumeNow=live=>send('/me/player/play'+dq('?'),undefined,live);
+const state=()=>api('/me/player').catch(()=>({}));
+const onDev=s=>!s.device||s.device.id===devId;
 // Resolves true once the song is playing from pos, or false if it failed or was replaced by a newer command.
 async function play(uri,pos,t,src){
-  const id=++cmdId,prev={...P};
+  const id=++cmdId,prev={...P},busy=starting;
   armed=null;starting=true;
   Object.assign(P,{uri,pos,at:performance.now(),playing:true}); // show it straight away
   if(t){P.track=t;P.dur=t.dur;P.src=src}
@@ -230,45 +242,98 @@ async function play(uri,pos,t,src){
   if(!devId)await loadDevs();
   if(id!==cmdId)return false;
   if(!devId)return fail(noDev());
-  try{await api('/me/player/play?device_id='+encodeURIComponent(devId),{method:'PUT',body:{uris:[uri],position_ms:Math.round(pos)}})}
-  catch(e){
-    if(e.status===404){await loadDevs();return fail('That device isn’t ready. Open Spotify on it, then try again.')}
-    return fail(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
+  const live=()=>id===cmdId;
+  let ready=false;
+  if(pos>0&&prev.uri===uri&&!busy){
+    try{ready=await jumpLoaded(uri,pos,live)}catch{} // if that fails, start the song again below
+    if(!live())return false;
   }
-  if(id!==cmdId)return false;
-  if(pos>0){
-    try{await jump(uri,pos,id)}
+  if(!ready){
+    try{await send('/me/player/play?device_id='+encodeURIComponent(devId),{uris:[uri],position_ms:Math.round(pos)},live)}
     catch(e){
-      if(id===cmdId){starting=false;lastCmd=0;toast('Couldn’t jump to your highlight: '+e.message);poll()}
-      return false;
+      if(e.status===404){await loadDevs();return fail('That device isn’t ready. Open Spotify on it, then try again.')}
+      return fail(e.status===403?'Playback needs Spotify Premium.':'Couldn’t play: '+e.message);
     }
-    if(id!==cmdId)return false;
+    if(!live())return false;
+    if(pos>0){
+      try{await jump(uri,pos,live)}
+      catch(e){
+        if(live()){starting=false;lastCmd=0;toast('Couldn’t start your highlight: '+e.message);poll()}
+        return false;
+      }
+      if(!live())return false;
+    }
   }
   starting=false;P.pos=pos;P.at=lastCmd=performance.now();draw();
   if(pos>0)checkJump(uri,pos,id);
   return true;
 }
-// Spotify can ignore the start position in the play request, so wait for the song to start, then seek.
-async function jump(uri,pos,id){
-  for(let i=0;i<6;i++){
-    await wait(300);
-    if(id!==cmdId)return;
-    const s=await api('/me/player').catch(()=>({}));
-    if(id!==cmdId)return;
-    if(s.item?.uri===uri&&s.is_playing)break;
+// Resume, accepting an error if the song turns out to be playing already.
+async function resume(uri,live){
+  for(let i=0;i<2;i++){
+    try{await resumeNow(live);return}
+    catch(e){
+      await wait(250);
+      if(!live())return;
+      const s=await state();
+      if(!live()||(s.item?.uri===uri&&s.is_playing))return;
+      if(i)throw e;
+    }
   }
-  await wait(250);
-  if(id===cmdId)await seekTo(pos);
 }
-// If Spotify reports a position far from the expected one, seek again (twice at most).
+// The song is already loaded: move straight there, so its start is never played.
+async function jumpLoaded(uri,pos,live){
+  const s=await state();
+  if(!live()||s.item?.uri!==uri||!s.device||!onDev(s))return false;
+  await seekTo(pos,live);
+  if(!s.is_playing&&live())await resume(uri,live);
+  return true;
+}
+// Spotify can ignore the start position and can't load a song silently.
+// So pause it as soon as it starts, move to the highlight while it's quiet, then resume.
+async function jump(uri,pos,live){
+  const t0=performance.now();
+  await pauseNow(live).catch(()=>{});
+  let paused=false,playing=0;
+  for(let i=0;i<10&&!paused;i++){
+    await wait(120);
+    if(!live())return;
+    const s=await state();
+    if(!live())return;
+    if(s.item?.uri!==uri||!onDev(s))continue; // still loading
+    if(!s.is_playing)paused=true;
+    else{
+      // The pause may have arrived before the song loaded. Try once more, then jump while it plays.
+      if(++playing===1)await pauseNow(live).catch(()=>{});
+      else break;
+    }
+  }
+  // Spotify can say "paused" before the phone has loaded the song, and would then lose the seek.
+  if(playing<2)await wait(Math.max(0,700-(performance.now()-t0)));
+  // Only resume once Spotify reports the new position, so a lost seek is repeated while it's still quiet.
+  for(let i=0;i<6;i++){
+    if(!live())return;
+    await seekTo(pos,live);
+    await wait(150);
+    if(!live())return;
+    const s=await state();
+    if(s.item?.uri===uri&&Math.abs(s.progress_ms-pos)<2500)break;
+  }
+  if(live())await resume(uri,live);
+}
+// If Spotify reports the wrong position, seek again (twice at most). If the song is still paused, resume it once.
 async function checkJump(uri,pos,id){
   for(let i=0;i<2;i++){
     await wait(1200);
     if(id!==cmdId)return;
     try{
       const s=await api('/me/player');
-      if(id!==cmdId||s.item?.uri!==uri||!s.is_playing||Math.abs(s.progress_ms-now())<2500)return;
-      await seekTo(pos);
+      if(id!==cmdId||s.item?.uri!==uri||!onDev(s))return;
+      const off=Math.abs(s.progress_ms-(s.is_playing?now():pos))>=2500,stuck=!s.is_playing&&!i;
+      if(!s.is_playing&&!stuck||s.is_playing&&!off)return;
+      const live=()=>id===cmdId;
+      if(off)await seekTo(pos,live);
+      if(stuck&&live())await resume(uri,live);
       if(id!==cmdId)return;
       P.pos=pos;P.at=lastCmd=performance.now();
     }catch{return}
@@ -283,8 +348,8 @@ async function toggle(){
   if(starting)return;
   cmdId++;
   try{
-    if(P.playing){P.pos=now();P.playing=false;draw();await api('/me/player/pause'+dq('?'),{method:'PUT'})}
-    else{await api('/me/player/play'+dq('?'),{method:'PUT'});P.at=performance.now();P.playing=true}
+    if(P.playing){P.pos=now();P.playing=false;draw();await pauseNow()}
+    else{await resumeNow();P.at=performance.now();P.playing=true}
     lastCmd=performance.now();
   }catch(e){toast('Couldn’t change playback: '+e.message)}
   draw();
@@ -313,7 +378,12 @@ async function poll(){
 async function finish(){
   const a=armed;armed=null;
   if(a.queue&&a.queue.length)playHl(a.queue.shift(),a.queue);
-  else{cmdId++;P.pos=now();P.playing=false;draw();try{await api('/me/player/pause'+dq('?'),{method:'PUT'})}catch{}lastCmd=performance.now();draw()}
+  else{
+    const id=++cmdId;
+    P.pos=now();P.playing=false;draw();
+    try{await pauseNow(()=>id===cmdId)}catch{}
+    if(id===cmdId){lastCmd=performance.now();draw()}
+  }
 }
 function tick(){
   if(armed&&!starting){if(P.uri!==armed.uri)armed=null;else if(now()>=armed.end)finish()}
