@@ -88,7 +88,7 @@ ul{list-style:none;margin:0;padding:0}
 <main id="songs" hidden>
   <h1>Songs</h1>
   <div class="devs"><select id="dev" aria-label="Play on"></select><button class="ghost" id="devr" style="min-height:44px;padding:8px 14px">Refresh</button></div>
-  <input id="q" type="search" placeholder="Filter this list" aria-label="Filter songs">
+  <input id="q" type="search" enterkeyhint="search" autocomplete="off" placeholder="Search songs or artists" aria-label="Search songs or artists in this list">
   <div class="chips" id="chips"></div>
   <div id="note"></div>
   <ul id="list"></ul>
@@ -97,6 +97,7 @@ ul{list-style:none;margin:0;padding:0}
 
 <main id="hls" hidden>
   <h1>Highlights</h1>
+  <input id="hq" type="search" enterkeyhint="search" autocomplete="off" placeholder="Search songs, artists or playlists" aria-label="Search highlights" style="margin-bottom:10px">
   <div class="bar2">
     <select id="sort" aria-label="Sort highlights">
       <option value="new">Newest first</option>
@@ -197,6 +198,12 @@ const wait=ms=>new Promise(f=>setTimeout(f,ms));
 const now=()=>P.playing&&!starting?Math.min(P.dur||1e9,P.pos+performance.now()-P.at):P.pos;
 let armed=null,mark={s:null,e:null},markUri=null,touched=false,dragging=null,zoom={a:0,b:0},lastCmd=0;
 let tracks=[],view=[],off=0,more=false,cur='liked',pls=[],hv=[];
+const PAGE=50;
+let shown=PAGE,loadId=0,loading=null,finding=false,loadErr='';
+// Search ignores case, accents and Hebrew vowel marks. Every word must appear, in any order.
+const fold=x=>String(x??'').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+const words=q=>fold(q).split(/\s+/).filter(Boolean);
+const has=(text,ws)=>ws.every(w=>text.includes(w));
 
 const norm=t=>{if(!t||!t.uri||t.type==='episode')return null;const im=t.album?.images||[];return{uri:t.uri,name:t.name,artist:(t.artists||[]).map(a=>a.name).join(', '),img:im[1]?.url||im[0]?.url||'',dur:t.duration_ms}};
 
@@ -450,39 +457,69 @@ function renderChips(){
   $('#chips').innerHTML=all.map(c=>`<button data-id="${esc(c.id)}" data-n="${esc(c.name)}" aria-pressed="${c.id===cur}">${esc(c.name)}</button>`).join('');
 }
 function renderList(){
-  const q=$('#q').value.trim().toLowerCase();
-  view=tracks.filter(t=>!q||(t.name+' '+t.artist).toLowerCase().includes(q));
+  const q=$('#q').value.trim(),ws=words(q);
+  view=ws.length?tracks.filter(t=>has(t.key,ws)):tracks;
   const count={};
   for(const h of hl)count[h.uri]=(count[h.uri]||0)+1;
   const badge=n=>n?`<span class="rng" role="img" aria-label="${n} highlight${n>1?'s':''}">★ ${n}</span>`:'';
-  $('#list').innerHTML=view.map((t,i)=>`<li class="row" data-i="${i}"><img loading="lazy" decoding="async" src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div>${badge(count[t.uri])}</li>`).join('');
-  $('#more').hidden=!more;
+  $('#list').innerHTML=view.slice(0,shown).map((t,i)=>`<li class="row" data-i="${i}"><img loading="lazy" decoding="async" src="${esc(t.img)}" alt=""><div class="meta"><b>${esc(t.name)}</b><span>${esc(t.artist)}</span></div>${badge(count[t.uri])}</li>`).join('');
+  $('#more').hidden=!(view.length>shown||more&&!finding&&!loading);
+  const n=tracks.length;
+  $('#note').textContent=loadErr?'Couldn’t load songs: '+loadErr
+    :finding&&ws.length?`Searching… ${n} songs checked`
+    :loading&&!n?'Loading…'
+    :!n&&!more?'No songs to show here. Spotify only shares songs from playlists you own or collaborate on.'
+    :ws.length&&!view.length?`No songs match “${q}” in this list.`:'';
 }
 function renderHl(){
-  const s=$('#sort').value;
+  const s=$('#sort').value,q=$('#hq').value.trim(),ws=words(q);
   const by={new:(x,y)=>y.at-x.at,title:(x,y)=>x.name.localeCompare(y.name),artist:(x,y)=>x.artist.localeCompare(y.artist),group:(x,y)=>x.src.localeCompare(y.src)||y.at-x.at};
-  hv=[...hl].sort(by[s]);
+  hv=hl.filter(x=>has(fold(x.name+' '+x.artist+' '+x.src),ws)).sort(by[s]);
   let h='',last;
   hv.forEach((x,i)=>{
     if(s==='group'&&x.src!==last){last=x.src;h+=`<li class="grp">${esc(x.src)}</li>`}
     h+=`<li class="row" data-i="${i}"><img loading="lazy" decoding="async" src="${esc(x.img)}" alt=""><div class="meta"><b>${esc(x.name)}</b><span>${esc(x.artist)}</span></div><span class="rng">${fmt(x.start)}–${fmt(x.end)}</span><button class="del" data-del="${i}" aria-label="Remove highlight">✕</button></li>`;
   });
-  $('#hlist').innerHTML=h||'<li class="empty">No highlights yet. Play a song, open the player, drag the handles around your favorite part, then save it.</li>';
+  $('#hlist').innerHTML=h||hl.length&&`<li class="empty">No highlights match “${esc(q)}”.</li>`||'<li class="empty">No highlights yet. Play a song, open the player, drag the handles around your favorite part, then save it.</li>';
   $('#playall').hidden=!hv.length;
 }
 
 /* ---------- library ---------- */
-async function load(reset){
-  if(reset){tracks=[];off=0;more=false;$('#note').textContent='Loading…';renderList()}
+// Loads one page. Resolves true if it worked and the list hasn't been switched since.
+function load(reset){
+  if(reset){loadId++;loading=null;finding=false;tracks=[];off=0;more=false;shown=PAGE}
+  else if(loading)return loading;
+  loadErr='';
+  const id=loadId;
+  const p=loadPage(id).finally(()=>{if(id===loadId){loading=null;renderList()}});
+  loading=p;renderList();
+  return p;
+}
+async function loadPage(id){
   try{
     const p='limit=50&offset='+off;
     const j=cur==='liked'?await api('/me/tracks?'+p):await api(`/playlists/${cur}/items?${p}`);
+    if(id!==loadId)return false;
     const items=j.items||[];
-    tracks.push(...items.map(i=>norm(i.item||i.track)).filter(Boolean));
-    off+=items.length;more=!!j.next;
-    $('#note').textContent=tracks.length?'':'No songs to show here. Spotify only shares songs from playlists you own or collaborate on.';
-  }catch(e){$('#note').textContent='Couldn’t load songs: '+e.message}
-  renderList();
+    for(const i of items){const t=norm(i.item||i.track);if(t){t.key=fold(t.name+' '+t.artist);tracks.push(t)}}
+    off+=items.length;more=!!j.next&&items.length>0;
+    return true;
+  }catch(e){
+    if(id===loadId)loadErr=e.message;
+    return false;
+  }
+}
+// Songs arrive 50 at a time, so while there's a search, keep loading until the whole list is checked.
+async function searchAll(){
+  const id=loadId,on=()=>id===loadId&&words($('#q').value).length>0;
+  if(finding||!on())return;
+  finding=true;renderList();
+  if(loading)await loading;
+  while(on()&&more&&!loadErr){
+    if(!await load(false))break;
+    await wait(100); // go easy on Spotify's request limit
+  }
+  if(id===loadId){finding=false;renderList()}
 }
 function tab(n){
   $('#songs').hidden=n!==1;$('#hls').hidden=n!==2;
@@ -497,10 +534,18 @@ function sheet(open){
 /* ---------- events ---------- */
 $('#connect').onclick=login;
 $('#t1').onclick=()=>tab(1);$('#t2').onclick=()=>tab(2);
-$('#q').oninput=renderList;
-$('#more').onclick=()=>load(false);
+let qt;
+$('#q').oninput=()=>{shown=PAGE;renderList();clearTimeout(qt);qt=setTimeout(searchAll,350)};
+$('#hq').oninput=renderHl;
+for(const q of ['#q','#hq'])$(q).onkeydown=e=>{if(e.key==='Enter')e.target.blur()}; // hides the phone keyboard
+$('#more').onclick=()=>{
+  shown+=PAGE;
+  if(words($('#q').value).length){loadErr='';renderList();searchAll()}
+  else if(shown>tracks.length&&more)load(false);
+  else renderList();
+};
 $('#sort').onchange=renderHl;
-$('#chips').onclick=e=>{const b=e.target.closest('button');if(!b)return;cur=b.dataset.id;renderChips();load(true)};
+$('#chips').onclick=e=>{const b=e.target.closest('button');if(!b)return;cur=b.dataset.id;renderChips();load(true);searchAll()};
 $('#list').onclick=e=>{const r=e.target.closest('.row');if(!r)return;const n=document.querySelector('#chips [aria-pressed=true]');playTrack(view[+r.dataset.i],n?n.dataset.n:'Liked songs')};
 $('#hlist').onclick=e=>{
   const d=e.target.closest('[data-del]');
